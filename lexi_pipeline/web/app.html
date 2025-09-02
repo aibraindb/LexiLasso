@@ -1,0 +1,109 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Lexi — Upload • OCR • Search • Lasso</title>
+  <style>
+    body{font-family:system-ui,Arial,sans-serif;margin:18px}
+    .row{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
+    #canvas{border:1px solid #ddd;border-radius:8px;max-width:100%}
+    .controls{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+    .result{padding:6px 8px;border:1px solid #ddd;border-radius:6px;margin-top:6px;cursor:pointer}
+    .result:hover{background:#f4f8ff}
+    .hint{font-size:12px;color:#666}
+  </style>
+</head>
+<body>
+  <h2>Lexi — Document Highlighter</h2>
+
+  <div class="row">
+    <form id="uploadForm">
+      <input type="file" id="file" accept="application/pdf" required />
+      <select id="backend">
+        <option value="tesseract">Tesseract</option>
+        <option value="paddle">PaddleOCR</option>
+      </select>
+      <button>Upload & OCR</button>
+    </form>
+    <div id="status" class="hint"></div>
+  </div>
+
+  <div class="controls">
+    <input id="search" placeholder="Search a field value (fuzzy)" size="40" />
+    <button id="searchBtn">Search</button>
+    <span class="hint">Drag on the page to lasso; we'll return text in that box.</span>
+  </div>
+
+  <canvas id="canvas" width="800" height="1000"></canvas>
+
+  <h3>Matches</h3>
+  <div id="matches"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script type="module">
+    const API = (p,body) => fetch(p,{method:body?'POST':'GET',headers: body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined}).then(r=>r.json());
+    let DOC=null, PDFURL=null, ANNOT=null, OUT=null;
+
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d'); let pdfPage=null, viewport=null, scale=1.5;
+    function toScreen(b){ const t=viewport.transform; return {x:b.x0*t[0]+t[4], y:b.y0*t[3]+t[5], w:(b.x1-b.x0)*t[0], h:(b.y1-b.y0)*t[3]} }
+    function fromScreen(x,y){ const inv = pdfjsLib.Util.inverseTransform(viewport.transform,[x,y]); return {x:inv[0], y:inv[1]} }
+    async function render(url){
+      const pdf = await pdfjsLib.getDocument(url).promise;
+      pdfPage = await pdf.getPage(1);
+      viewport = pdfPage.getViewport({scale});
+      canvas.width=viewport.width; canvas.height=viewport.height;
+      await pdfPage.render({canvasContext:ctx, viewport}).promise;
+    }
+    function drawBoxes(boxes,color='rgba(0,160,255,.25)'){
+      ctx.save(); ctx.fillStyle=color; ctx.strokeStyle='rgba(0,120,200,.8)'; ctx.lineWidth=2;
+      for(const b of boxes){ const r=toScreen(b); ctx.fillRect(r.x,r.y,r.w,r.h); ctx.strokeRect(r.x,r.y,r.w,r.h); }
+      ctx.restore();
+    }
+
+    // Upload
+    document.getElementById('uploadForm').addEventListener('submit', async (e)=>{
+      e.preventDefault();
+      const f = document.getElementById('file').files[0]; if(!f) return;
+      const backend = document.getElementById('backend').value;
+      const fd = new FormData(); fd.append('pdf', f); fd.append('backend', backend);
+      document.getElementById('status').textContent='Uploading...';
+      const res = await fetch('http://localhost:8000/upload',{method:'POST',body:fd}).then(r=>r.json());
+      if(!res.ok){ document.getElementById('status').textContent='Upload failed'; return; }
+      DOC = res.doc_id; PDFURL = 'http://localhost:8000'+res.pdf_url; ANNOT = 'http://localhost:8000'+res.annotated_tokens_url; OUT = 'http://localhost:8000'+res.out_dir;
+      document.getElementById('status').textContent=`Doc ${DOC} processed.`;
+      await render(ANNOT); // or render(PDFURL) for the clean page
+    });
+
+    // Search
+    document.getElementById('searchBtn').addEventListener('click', async ()=>{
+      if(!DOC) return alert('Upload a document first');
+      const q = document.getElementById('search').value.trim(); if(!q) return;
+      const res = await API('http://localhost:8000/search', {doc_id:DOC, query:q, topk:5});
+      document.getElementById('matches').innerHTML='';
+      await pdfPage.render({canvasContext:ctx, viewport}).promise;
+      const boxes = res.matches.map(m=>m.bbox); drawBoxes(boxes);
+      for(const m of res.matches){
+        const div=document.createElement('div'); div.className='result';
+        div.textContent=`[${m.score}] p${m.page}: ${m.text.slice(0,120)}`;
+        div.onclick=async()=>{ await pdfPage.render({canvasContext:ctx, viewport}).promise; drawBoxes([m.bbox]); };
+        document.getElementById('matches').appendChild(div);
+      }
+    });
+
+    // Lasso
+    let down=null;
+    canvas.addEventListener('mousedown', e=>{ down={x:e.offsetX,y:e.offsetY}; });
+    canvas.addEventListener('mouseup', async (e)=>{
+      if(!down || !DOC) return;
+      const a=fromScreen(down.x,down.y), b=fromScreen(e.offsetX,e.offsetY);
+      const rect={doc_id:DOC, page:1, x0:Math.min(a.x,b.x), y0:Math.min(a.y,b.y), x1:Math.max(a.x,b.x), y1:Math.max(a.y,b.y)};
+      const res = await API('http://localhost:8000/lasso', rect);
+      console.log('LASSO TEXT:\\n'+res.text);
+      await pdfPage.render({canvasContext:ctx, viewport}).promise;
+      drawBoxes(res.lines.map(l=>l.bbox), 'rgba(0,200,120,.25)');
+      down=null;
+    });
+  </script>
+</body>
+</html>
